@@ -1,103 +1,125 @@
+const { readFileSync, writeFileSync, readdirSync } = require('node:fs');
+
 // Last-Line Deduper: keep each distinct line's last occurrence, in order.
-//
-// Backward byte scan over the raw Buffer (no string decode, so a BOM and
-// Unicode separators are ordinary bytes), hashing each line as it is
-// scanned. An open-addressing table remembers lines already seen from
-// the end -- exactly those whose last occurrence has been kept -- and
-// every hash hit is verified byte for byte, so the engineered 32-bit
-// hash collisions in the tests cannot merge distinct lines. Kept lines
-// are compacted in place from the end of the buffer (short ones copied
-// by hand, backwards, since the move overlaps), so the output is the
-// tail of the input buffer: last-occurrence order, one copy, no extra
-// allocation. The table is sized from the file size and grown by
-// rehashing from the stored hashes if the distinct count demands it.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-
-const name = readdirSync("/input")[0];
-const buf = readFileSync("/input/" + name);
-const n = buf.length;
-const out = "/output/" + name.slice(0, -3) + ".out";
-
-// A single line is its own answer.
-if (buf.indexOf(10) === n - 1) {
-  writeFileSync(out, buf);
-} else {
-  // Table of [hash, keptStart + 1] pairs; keptStart + 1 == 0 is empty.
-  let cap = 1024;
-  while (cap < n / 8) cap <<= 1;
+// One backward byte scan. Lines of 1-2 bytes use direct bitmaps; lines of
+// 3-6 bytes pack exactly into a number key (no byte compare needed); longer
+// lines use a sampled hash (first/middle/last bytes + length) with a full
+// byte compare on a hash hit, so hash collisions can never merge two
+// different lines. Kept lines are compacted in place from the end of the
+// buffer, so the answer is a single slice with no extra allocation.
+function dedupe(buf) {
+  const n = buf.length;
+  let cap = 1 << 16;
+  while (cap < n / 8 && cap < (1 << 21)) cap <<= 1;
   let mask = cap - 1;
-  let limit = cap * 0.85;
-  let tab = new Int32Array(cap * 2);
-  let used = 0;
-  let w = n; // write pointer: kept bytes accumulate in buf[w..n]
-  let end = n; // current line is buf[start..end], end just past its LF
+  let shortTable = new Float64Array(cap);
+  let shortCount = 0;
+  let longStarts = new Int32Array(cap).fill(-1);
+  let longLens = new Int32Array(cap);
+  let longHash = new Int32Array(cap);
+  let longCount = 0;
+  const seen1 = new Uint8Array(256);
+  const seen2 = new Uint8Array(65536);
+  let write = n;
+  let end = n;
+  let len = 0;
+  let pack = 0;
 
-  while (end > 0) {
-    // Scan the line's content backward, FNV-1a hashing as we go.
-    let h = 0x811c9dc5 | 0;
-    let i = end - 2;
-    for (;;) {
-      if (i < 0) break;
-      const b = buf[i];
-      if (b === 10) break;
-      h = Math.imul(h ^ b, 0x01000193);
-      i--;
-    }
-    const start = i + 1;
-    const len = end - start - 1;
-    // One multiply mixes in the length and spreads the low bits.
-    const hash = Math.imul(h ^ (len + 1), 0x9e3779b1);
-
-    let slot = hash & mask;
-    for (;;) {
-      const idx = slot << 1;
-      const stored = tab[idx + 1];
-      if (stored === 0) {
-        // Keep this line: move it down to the write pointer and store
-        // the compacted position (later copies land below it, never
-        // on it), so byte verification reads the kept copy.
-        w -= end - start;
-        if (w !== start) {
-          if (len < 64) {
-            for (let k = len; k >= 0; k--) buf[w + k] = buf[start + k];
-          } else {
-            buf.copy(buf, w, start, end);
-          }
-        }
-        tab[idx] = hash;
-        tab[idx + 1] = w + 1;
-        if (++used > limit) {
-          // Grow: rehash from stored hashes, no byte rescan.
-          const old = tab;
-          cap <<= 1;
-          mask = cap - 1;
-          limit = cap * 0.85;
-          tab = new Int32Array(cap * 2);
-          for (let j = 0; j < old.length; j += 2) {
-            const s = old[j + 1];
-            if (s === 0) continue;
-            let sl = old[j] & mask;
-            while (tab[(sl << 1) + 1] !== 0) sl = (sl + 1) & mask;
-            tab[sl << 1] = old[j];
-            tab[(sl << 1) + 1] = s;
-          }
-        }
-        break;
+  function growShort() {
+    const old = shortTable;
+    cap <<= 1; mask = cap - 1;
+    shortTable = new Float64Array(cap);
+    // long table keeps old cap? No: long arrays sized by old cap; grow them too to keep mask shared
+    const os = longStarts, ol = longLens, oh = longHash;
+    longStarts = new Int32Array(cap).fill(-1);
+    longLens = new Int32Array(cap);
+    longHash = new Int32Array(cap);
+    for (let i = 0; i < old.length; i++) {
+      const v = old[i];
+      if (v !== 0) {
+        const packv = v - 1;
+        // len unknown from pack alone for slot mix: recompute len from magnitude
+        let l = 0; let p = packv;
+        while (p > 0) { l++; p = Math.floor(p / 256); }
+        let slot = (Math.imul((packv | 0) ^ l, 2654435761) >>> 0) & mask;
+        while (shortTable[slot] !== 0) slot = (slot + 1) & mask;
+        shortTable[slot] = v;
       }
-      if (tab[idx] === hash) {
-        // Verify byte for byte, including that the stored line ends
-        // exactly there (its LF at storedStart + len).
-        const ss = stored - 1;
-        if (buf[ss + len] === 10) {
-          let k = 0;
-          while (k < len && buf[ss + k] === buf[start + k]) k++;
-          if (k === len) break; // duplicate: drop this earlier copy
-        }
+      if (os[i] >= 0) {
+        let slot = (oh[i] >>> 0) & mask;
+        while (longStarts[slot] >= 0) slot = (slot + 1) & mask;
+        longStarts[slot] = os[i]; longLens[slot] = ol[i]; longHash[slot] = oh[i];
       }
-      slot = (slot + 1) & mask;
     }
-    end = start;
   }
 
-  writeFileSync(out, buf.subarray(w));
+  for (let i = n - 2; i >= -1; i--) {
+    const b = i >= 0 ? buf[i] : 10;
+    if (b !== 10) {
+      if (len < 6) pack = pack * 256 + b;
+      len++;
+      continue;
+    }
+    const start = i + 1;
+    if (len === 1) {
+      const key = buf[start];
+      if (!seen1[key]) { seen1[key] = 1; write -= 2; buf[write] = key; buf[write + 1] = 10; }
+    } else if (len === 2) {
+      const key = buf[start] * 256 + buf[start + 1];
+      if (!seen2[key]) { seen2[key] = 1; const b0 = buf[start]; const b1 = buf[start + 1]; write -= 3; buf[write] = b0; buf[write + 1] = b1; buf[write + 2] = 10; }
+    } else if (len <= 6) {
+      if (shortCount > cap * 0.7) growShort();
+      const key = pack + 1;
+      let slot = (Math.imul((pack | 0) ^ len, 2654435761) >>> 0) & mask;
+      for (;;) {
+        const v = shortTable[slot];
+        if (v === 0) {
+          shortTable[slot] = key; shortCount++;
+          write -= (len + 1);
+          for (let j = len; j >= 0; j--) buf[write + j] = buf[start + j];
+          break;
+        }
+        if (v === key) break;
+        slot = (slot + 1) & mask;
+      }
+    } else {
+      if (longCount > cap * 0.7) growShort();
+      const mid = start + (len >> 1);
+      const hv = Math.imul((pack | 0) ^ len, 2654435761)
+        ^ Math.imul(buf[start] * 16777216 + buf[start + 1] * 65536 + buf[start + 2] * 256 + buf[start + 3], 2246822519)
+        ^ Math.imul(buf[mid - 2] * 16777216 + buf[mid - 1] * 65536 + buf[mid] * 256 + buf[mid + 1], 3266489917)
+        ^ Math.imul(buf[start + (len >> 2)] * 65536 + buf[start + ((len * 3) >> 2)] * 256 + buf[start + (len >> 3)], 668265263)
+        ^ ((pack / 4294967296) | 0);
+      let hv2 = hv ^ (hv >>> 16); hv2 = Math.imul(hv2, 2246822519); hv2 ^= hv2 >>> 13;
+      let slot = (hv2 >>> 0) & mask;
+      for (;;) {
+        const s2 = longStarts[slot];
+        if (s2 < 0) {
+          write -= (len + 1);
+          buf.copyWithin(write, start, end);
+          longStarts[slot] = write; longLens[slot] = len; longHash[slot] = hv2; longCount++;
+          break;
+        }
+        if (longLens[slot] === len && longHash[slot] === hv2) {
+          if (len >= 32) { if (buf.compare(buf, s2, s2 + len, start, start + len) === 0) break; }
+          else {
+            let eq = true;
+            for (let j = 0; j < len; j++) if (buf[start + j] !== buf[s2 + j]) { eq = false; break; }
+            if (eq) break;
+          }
+        }
+        slot = (slot + 1) & mask;
+      }
+    }
+    end = start;
+    len = 0; pack = 0;
+  }
+  return buf.subarray(write);
+}
+
+const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+for (const name of readdirSync(inputDir)) {
+  const data = readFileSync(inputDir + '/' + name);
+  writeFileSync(outputDir + '/' + name.slice(0, -2) + 'out', dedupe(data));
 }
