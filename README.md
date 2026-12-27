@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/MiftzAphonk/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/rank.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
 [![reward](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/MiftzAphonk/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/reward.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
 
-Fastest Node 22 last-line deduper: one backward byte scan, exact packed keys for short lines, sampled-hash table with full byte compare for long lines, in-place compaction.
+Fastest Node 22 last-line deduper: one backward byte scan with a rotate-xor hash over every byte, direct bitmaps for 1-2 byte lines, a fingerprint-probed table with full byte compare for longer lines, in-place compaction.
 
 ## Run it
 
